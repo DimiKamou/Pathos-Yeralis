@@ -35,7 +35,12 @@ export function Orders(_props: ViewProps) {
     id: string,
     body: { payment?: string; fulfillment?: string; trackingCarrier?: string | null; trackingNumber?: string | null },
   ) {
-    // optimistic
+    // optimistic, rolled back if the server refuses (e.g. Stripe rejects a refund)
+    const before = orders.find((o) => o.id === id);
+    const rollback = (message: string) => {
+      if (before) setOrders((prev) => prev.map((o) => (o.id === id ? before : o)));
+      alert(message);
+    };
     setOrders((prev) => prev.map((o) => (o.id === id ? { ...o, ...body } : o)));
     try {
       const res = await fetch(`/api/admin/orders/${id}`, {
@@ -45,8 +50,9 @@ export function Orders(_props: ViewProps) {
       });
       const data = await res.json();
       if (data.order) setOrders((prev) => prev.map((o) => (o.id === id ? data.order : o)));
+      else rollback(data.error || "Could not update the order.");
     } catch {
-      /* keep optimistic state */
+      rollback("Could not reach the server. Reload to see the order's current status.");
     }
   }
 
@@ -176,7 +182,7 @@ export function Orders(_props: ViewProps) {
                               <Btn
                                 variant="ghost"
                                 onClick={() => {
-                                  if (confirm(`Refund order #${o.number}? This restocks the items${o.method === "Card" || o.method === "Apple Pay" || o.method === "Google Pay" ? " and refunds via Stripe" : ""}.`))
+                                  if (confirm(`Refund order #${o.number}? This restocks the items${o.method !== "Bank transfer" && o.method !== "Card (demo)" ? " and refunds via Stripe" : ""}.`))
                                     patch(o.id, { payment: "Refunded" });
                                 }}
                                 className="!px-3 !py-1.5"

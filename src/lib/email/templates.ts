@@ -62,6 +62,16 @@ ${lineRows(o.lines)}
 </table></td></tr>`);
 }
 
+// Paid, but an item sold out before the order could be recorded.
+export function autoRefundHtml(o: { customer: string; totalEur: number }): string {
+  const first = (o.customer.split(" ")[0] || "there").replace(/[<>&"]/g, "");
+  return shell(`
+<tr><td style="background:${PAPER};padding:40px 48px;" align="center">
+<div style="font-family:'Cormorant Garamond',Georgia,serif;font-size:30px;font-weight:500;color:${INK};">We’re sorry, ${first}</div>
+<p style="font-size:14px;font-weight:300;line-height:1.8;color:${MUTE};max-width:400px;margin:14px auto 0;">A piece in your bag sold out while your payment was going through, so we couldn’t place the order. We’ve refunded <strong style="color:${INK};">${eur(o.totalEur)}</strong> in full. It usually takes 5–10 business days to appear on your statement.</p>
+</td></tr>`);
+}
+
 // Bank transfer → "Almost there" with IBAN + reference.
 export function bankInstructionsHtml(o: OrderEmailData): string {
   const b = o.bank!;

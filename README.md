@@ -16,7 +16,7 @@ high-fidelity prototypes in [`prototypes/`](./prototypes).
 | Framework | Next.js 15 (App Router) + TypeScript |
 | Styling | Tailwind CSS v3 (tokens ported 1:1 from the prototypes) |
 | Database | PostgreSQL via Prisma |
-| Payments | Stripe — Payment Element (card) + Payment Request Button (Apple/Google Pay) + manual bank transfer |
+| Payments | Stripe Payment Element (cards, Apple/Google Pay, …) + manual bank transfer |
 | Email | Resend behind a swappable interface (dev falls back to a console logger) |
 | Auth | Signed-cookie session for the **admin** only; checkout is guest-first |
 | Hosting | Vercel |
@@ -94,48 +94,60 @@ Re-running is safe (idempotent upserts). Default admin login:
 
 ## Payments
 
-**Offline by default:** with no Stripe keys set, the storefront offers a
-**Card (demo)** option that creates a real *paid* test order (via
+**Offline by default:** with no Stripe keys set, development offers a
+**Card (demo)** option that creates a simulated *paid* order (via
 `/api/checkout/demo`) so you can walk the full card → "Thank you" → admin flow
 with **no network**. Bank transfer also works fully offline. The demo route is
-**hard-disabled the moment `STRIPE_SECRET_KEY` is set**, so it can never run in
-production.
+disabled when Stripe keys are present, and in production unless
+`ALLOW_DEMO_CHECKOUT=1`.
 
-**Turn on real card + wallet payments (Stripe test mode):** add your Stripe
-**test** keys to `.env`, then restart `npm run dev`:
+**Turn on online payments:** add your Stripe keys to `.env` (use a
+[sandbox](https://docs.stripe.com/sandboxes) while testing) and restart:
 
 ```
-STRIPE_SECRET_KEY=sk_test_…
-NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY=pk_test_…
+STRIPE_SECRET_KEY=…
+NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY=…
+STRIPE_WEBHOOK_SECRET=…
 ```
 
-Get them at <https://dashboard.stripe.com/test/apikeys>. Once set, checkout uses
-Stripe for real:
+Both keys must be from the same mode (test or live); otherwise online payment is
+switched off and the reason is logged. Checkout then offers:
 
-- **Card** — Stripe Payment Element. Test card `4242 4242 4242 4242`, any future
-  expiry + any CVC.
-- **Apple Pay / Google Pay** — Stripe Payment Request Button. The express button
-  only appears in a browser/device that actually has a wallet configured;
-  otherwise the storefront shows disabled fallback pills.
+- **Pay online** — Stripe Payment Element: cards, Apple Pay, Google Pay, Klarna
+  and anything else you enable in the Stripe dashboard. Test card
+  `4242 4242 4242 4242`, any future expiry + any CVC.
 - **Bank transfer / deposit** — creates the order as **`Awaiting payment`**,
   shows the IBAN/BIC/beneficiary (from the `BANK_*` env) and instructs the
   customer to use their order number as the reference. An admin marks it
   **Paid** in the dashboard once the deposit clears.
-- **Klarna** — intentionally left out; the Stripe webhook is the clean seam to
-  add async methods later.
 
 The server **always recomputes prices, the discount, and the total from the DB**
 (`src/lib/orders.ts`) — client cart values are never trusted.
 
-### Stripe webhook (optional locally)
+### How a payment becomes an order
+
+1. `/api/checkout/intent` prices the cart, creates the PaymentIntent and saves a
+   `PendingCheckout` snapshot (items, prices, address).
+2. The shopper pays.
+3. `payment_intent.succeeded` (webhook) **and** `/api/checkout/complete` (browser)
+   both call `finalizePayment()` in `src/lib/checkout.ts`. Whichever arrives first
+   creates the order; the other finds it. If an item sold out meanwhile, the
+   payment is refunded in full and the customer is emailed.
+
+Refunding from `/admin` refunds through Stripe first; a full refund issued in the
+Stripe dashboard is synced back by `charge.refunded`.
+
+### Stripe webhook (required with Stripe keys)
 
 ```bash
-stripe listen --forward-to localhost:3000/api/stripe/webhook
+stripe listen --events payment_intent.succeeded,charge.refunded --forward-to localhost:3000/api/stripe/webhook
 # put the printed whsec_… into STRIPE_WEBHOOK_SECRET
 ```
 
-`/checkout/complete` records paid orders synchronously; the webhook
-(`payment_intent.succeeded`) is the reconciliation safety net.
+### Tests
+
+`npm test` runs the payment logic against a throwaway SQLite database and a fake
+Stripe API (no keys or network needed).
 
 ## Email
 
@@ -182,7 +194,7 @@ API routes**, keeping the same data shapes so the UI ported cleanly.
 4. Run the schema against the prod DB once: `npm run db:push` (or commit a
    migration and run `prisma migrate deploy`), then `npm run db:seed`.
 5. Add a Stripe webhook endpoint → `https://<your-domain>/api/stripe/webhook`
-   for `payment_intent.succeeded`; put its signing secret in
+   for `payment_intent.succeeded` and `charge.refunded`; put its signing secret in
    `STRIPE_WEBHOOK_SECRET`.
 6. Deploy. `npm run build` runs `prisma generate` automatically.
 

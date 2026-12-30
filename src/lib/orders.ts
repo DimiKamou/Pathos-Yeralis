@@ -50,6 +50,8 @@ export async function priceCart(
 
   const lines: PricedLine[] = [];
   const unavailable: { name: string; reason: string }[] = [];
+  // Total per product: variants (sizes, lengths) share one stock count.
+  const wanted = new Map<string, number>();
   for (const c of boundedCart) {
     const p = byId.get(c.id);
     if (!p) continue; // silently drop unknown ids
@@ -65,7 +67,9 @@ export async function priceCart(
     }
     const qty = Math.min(99, c.qty);
     if (p.status !== "Active") unavailable.push({ name, reason: "no longer available" });
-    else if (p.stock < qty) unavailable.push({ name, reason: p.stock <= 0 ? "out of stock" : `only ${p.stock} left` });
+    const totalQty = (wanted.get(p.id) ?? 0) + qty;
+    wanted.set(p.id, totalQty);
+    if (p.status === "Active" && p.stock < totalQty) unavailable.push({ name, reason: p.stock <= 0 ? "out of stock" : `only ${p.stock} left` });
     lines.push({ productId: p.id, art: p.art, name, variant, qty, priceCents: p.priceCents });
   }
 
@@ -149,7 +153,8 @@ export async function createOrder(params: {
   contact: ContactInput;
   priced: PricedCart;
   payment: "Paid" | "Awaiting payment";
-  method: string; // Card | Apple Pay | Google Pay | Bank transfer
+  method: string; // Card | Apple Pay | Google Pay | Klarna | … | Bank transfer
+  // Set for Stripe payments: requires (and consumes) its open PendingCheckout.
   stripePaymentIntentId?: string | null;
   isGift?: boolean;
   giftMessage?: string | null;
@@ -168,6 +173,18 @@ export async function createOrder(params: {
     const number = await nextOrderNumber();
     try {
       const order = await prisma.$transaction(async (tx) => {
+        // 0) Claim the paid checkout. The webhook and the browser race to
+        // finalize the same payment; only one may create the order.
+        if (stripePaymentIntentId) {
+          const claim = await tx.pendingCheckout.updateMany({
+            where: { paymentIntentId: stripePaymentIntentId, status: "open" },
+            data: { status: "completed" },
+          });
+          if (claim.count !== 1) {
+            throw Object.assign(new Error("ALREADY_FINALIZED"), { code: "ALREADY_FINALIZED" });
+          }
+        }
+
         // 1) Guarded stock decrement + sold increment, together, per line.
         for (const l of priced.lines) {
           const res = await tx.product.updateMany({
@@ -187,7 +204,8 @@ export async function createOrder(params: {
           const updated = await tx.$executeRaw`UPDATE "Discount" SET "uses" = "uses" + 1 WHERE "code" = ${priced.discount.code} AND ("maxUses" IS NULL OR "uses" < "maxUses")`;
           if (updated === 0) {
             const row = await tx.discount.findUnique({ where: { code: priced.discount.code } });
-            if (row) {
+            // Already paid at the discounted price → honour it.
+            if (row && !stripePaymentIntentId) {
               const e = new Error("DISCOUNT_LIMIT");
               (e as Error & { code?: string }).code = "DISCOUNT_LIMIT";
               throw e;
@@ -238,7 +256,7 @@ export async function createOrder(params: {
     } catch (e) {
       const code = (e as { code?: string }).code;
       // Business rejections must never be retried — propagate to the caller.
-      if (code === "OUT_OF_STOCK" || code === "DISCOUNT_LIMIT") throw e;
+      if (code === "OUT_OF_STOCK" || code === "DISCOUNT_LIMIT" || code === "ALREADY_FINALIZED") throw e;
       // Retry on order-number collisions and transient DB contention (SQLite
       // write-lock / socket timeout / deadlock) with jittered backoff. This
       // turns a burst of concurrent checkouts into success-or-clean-OUT_OF_STOCK

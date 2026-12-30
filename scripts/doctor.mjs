@@ -46,6 +46,13 @@ if (!url) {
   warn("If this is the first run, apply schema + seed:  npm run setup");
 }
 
+// payments
+const set = (k) => !!env[k] && !/_x+$/.test(env[k]);
+if (!set("STRIPE_SECRET_KEY") && !set("NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY")) ok("Payments: demo card (dev only) + bank transfer; no Stripe keys set");
+else if (!set("STRIPE_SECRET_KEY") || !set("NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY")) bad("Stripe needs BOTH STRIPE_SECRET_KEY and NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY; online payment is off");
+else if (!set("STRIPE_WEBHOOK_SECRET")) bad("STRIPE_WEBHOOK_SECRET missing; paid orders can be lost if the browser drops off");
+else ok("Stripe keys + webhook secret set");
+
 // admin creds
 ok(`Admin login:  ${env.ADMIN_EMAIL || "admin@pathos-yeralis.gr"} / ${env.ADMIN_PASSWORD || "change-me"}`);
 
