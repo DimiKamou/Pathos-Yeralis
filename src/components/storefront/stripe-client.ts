@@ -2,14 +2,14 @@
 
 import { loadStripe, type Stripe } from "@stripe/stripe-js";
 
-// Singleton browser Stripe instance. Null when no publishable key is set
-// (the storefront then offers bank transfer only).
+// Singleton browser Stripe instance. The key comes from /api/checkout/config.
 let promise: Promise<Stripe | null> | null = null;
 
-export function getStripePromise(): Promise<Stripe | null> | null {
-  const key = process.env.NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY;
-  if (!key) return null;
-  if (!promise) promise = loadStripe(key);
+export function getStripePromise(key: string): Promise<Stripe | null> {
+  promise ??= loadStripe(key).catch((e) => {
+    promise = null; // let a later attempt reload the script
+    throw e;
+  });
   return promise;
 }
 

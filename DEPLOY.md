@@ -86,7 +86,8 @@ Render — persistent disk + `DATABASE_URL="file:/data/prod.db"` + run
 | `ADMIN_PASSWORD` | ✅ | Admin login — **change from the demo** |
 | `ADMIN_SESSION_SECRET` | ✅ (prod) | Signs the admin cookie. App refuses to start in prod if missing/weak. Render auto-generates it; elsewhere use `openssl rand -base64 32` |
 | `NEXT_PUBLIC_SITE_URL` | ✅ | Public HTTPS URL (emails, sitemap, JSON-LD, canonical) |
-| `STRIPE_SECRET_KEY` + `NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY` + `STRIPE_WEBHOOK_SECRET` | optional | Live cards + Apple/Google Pay. Without them: bank transfer + demo checkout |
+| `STRIPE_SECRET_KEY` + `NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY` + `STRIPE_WEBHOOK_SECRET` | optional, all three together | Cards, Apple/Google Pay and other Stripe methods. Without them: bank transfer only |
+| `ALLOW_DEMO_CHECKOUT` | optional | `1` enables simulated card payments in production. Client demos only: it records **Paid** orders without payment |
 | `RESEND_API_KEY` / `EMAIL_FROM` | optional | Send real email (else logged to the server console) |
 | `ORDER_NOTIFY_EMAIL` | optional | Where new-order alerts go (defaults to `ADMIN_EMAIL`) |
 
@@ -97,10 +98,17 @@ Render — persistent disk + `DATABASE_URL="file:/data/prod.db"` + run
 - [ ] `ADMIN_PASSWORD` changed from the demo.
 - [ ] `NEXT_PUBLIC_SITE_URL` = your real HTTPS domain (admin cookies are `Secure` in prod).
 - [ ] Real bank details in `src/lib/bank.ts` (the IBAN shown at bank-transfer checkout).
-- [ ] (When ready for **live cards**) add Stripe keys, and first make the Stripe
-      webhook authoritative for order creation — see the QA notes — so a dropped
-      connection after a charge can't leave a paid-but-missing order. Bank-transfer
-      + demo are unaffected.
+- [ ] **Online payments** (Stripe):
+  1. Set the live secret + publishable keys.
+  2. Add a webhook endpoint `https://<your-domain>/api/stripe/webhook` with the events
+     `payment_intent.succeeded` and `charge.refunded`; put its signing secret in
+     `STRIPE_WEBHOOK_SECRET`. This is **required**: it records orders whose browser
+     never came back after paying.
+  3. Choose methods in Stripe → Settings → Payment methods, and register your domain
+     there for Apple Pay / Google Pay.
+  4. Place one real order, check it appears in `/admin`, then refund it from there.
+- [ ] Existing database: run `npm run db:push` once for the new `PendingCheckout` table
+      (Render does this on startup).
 - [ ] Optional: `RESEND_API_KEY` so order/shipping/owner emails actually send.
 - [ ] Set up a periodic copy of `/data/prod.db` (your backups).
 

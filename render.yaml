@@ -51,8 +51,8 @@ services:
       - key: EMAIL_FROM
         sync: false
       - key: STRIPE_SECRET_KEY
-        sync: false # set to enable live cards/wallets (else bank-transfer + demo)
+        sync: false # set to enable cards/wallets (else bank transfer only)
       - key: NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY
         sync: false
       - key: STRIPE_WEBHOOK_SECRET
-        sync: false
+        sync: false # required together with the two Stripe keys

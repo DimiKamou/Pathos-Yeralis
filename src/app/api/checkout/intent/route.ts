@@ -1,32 +1,41 @@
 import { NextResponse } from "next/server";
+import type Stripe from "stripe";
 import { z } from "zod";
-import { priceCart } from "@/lib/orders";
+import { prisma } from "@/lib/prisma";
+import { checkoutSchema, type CheckoutSnapshot } from "@/lib/checkout";
+import { countryCode, priceCart } from "@/lib/orders";
+import { rateLimit } from "@/lib/rate-limit";
 import { getStripe, isStripeConfigured } from "@/lib/stripe";
 
-const schema = z.object({
-  cart: z.array(z.object({ id: z.string(), variant: z.string().optional(), qty: z.number() })),
-  discountCode: z.string().optional().nullable(),
-  email: z.string().optional(),
-  // When present, the existing intent's amount is updated instead of creating
-  // a new one — so changing the discount mid-checkout keeps the same card field.
-  paymentIntentId: z.string().optional().nullable(),
+const schema = checkoutSchema.extend({
+  // When present, the existing intent is re-priced instead of creating a new
+  // one, so changing the discount mid-checkout keeps the same card field.
+  clientSecret: z.string().optional().nullable(),
 });
 
-// Creates a Stripe PaymentIntent for the server-recomputed cart total. Powers
-// both the Payment Element (card) and the Payment Request Button (Apple/Google
-// Pay) — they share one clientSecret. Bank transfer skips this route.
+const SNAPSHOT_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+
+// Prices the cart server-side, creates/updates the PaymentIntent, and stores
+// the snapshot that finalizePayment() later turns into an order.
 export async function POST(req: Request) {
   if (!isStripeConfigured()) {
+    return NextResponse.json({ ok: false, error: "Online payment is unavailable. Please use bank transfer." }, { status: 503 });
+  }
+  // Slow down card-testing bots, which need a stream of fresh intents.
+  const ip = req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() || "unknown";
+  const { ok: allowed, retryAfter } = rateLimit("intent:" + ip, 60, 5 * 60 * 1000);
+  if (!allowed) {
     return NextResponse.json(
-      { ok: false, error: "Stripe is not configured. Use bank transfer or set STRIPE_SECRET_KEY." },
-      { status: 503 },
+      { ok: false, error: "Too many attempts. Please try again in a few minutes." },
+      { status: 429, headers: { "Retry-After": String(retryAfter) } },
     );
   }
+
   let data: z.infer<typeof schema>;
   try {
     data = schema.parse(await req.json());
   } catch {
-    return NextResponse.json({ ok: false, error: "Invalid cart" }, { status: 400 });
+    return NextResponse.json({ ok: false, error: "Please check your details and try again." }, { status: 400 });
   }
 
   const priced = await priceCart(data.cart, data.discountCode);
@@ -35,51 +44,77 @@ export async function POST(req: Request) {
   }
   if (!priced.allAvailable) {
     return NextResponse.json(
-      { ok: false, error: "Some items are no longer available", unavailable: priced.unavailable },
+      {
+        ok: false,
+        error: "No longer available: " + priced.unavailable.map((u) => `${u.name} (${u.reason})`).join(", "),
+        unavailable: priced.unavailable,
+      },
       { status: 409 },
     );
   }
   if (priced.totalCents < 50) {
-    return NextResponse.json({ ok: false, error: "Order total is below the minimum" }, { status: 400 });
+    return NextResponse.json({ ok: false, error: "Online payment needs a total of at least €0.50." }, { status: 400 });
   }
 
-  const stripe = getStripe();
-  const metadata = { discountCode: priced.discount?.code ?? "", email: data.email ?? "" };
+  const { contact } = data;
+  const params = {
+    amount: priced.totalCents,
+    metadata: { discountCode: priced.discount?.code ?? "", email: contact.email },
+    shipping: {
+      name: contact.name,
+      address: {
+        line1: contact.address ?? "",
+        city: contact.city ?? "",
+        postal_code: contact.zip ?? "",
+        country: countryCode(contact.country),
+      },
+    },
+  };
 
-  let intent;
-  if (data.paymentIntentId) {
-    // Reuse the same intent (keeps the mounted card field) and just re-price.
-    try {
-      const current = await stripe.paymentIntents.retrieve(data.paymentIntentId);
-      if (current.status === "requires_payment_method" || current.status === "requires_confirmation") {
-        intent = await stripe.paymentIntents.update(data.paymentIntentId, {
-          amount: priced.totalCents,
-          metadata,
-        });
+  try {
+    const stripe = getStripe();
+    let intent: Stripe.PaymentIntent | null = null;
+
+    if (data.clientSecret) {
+      const current = await stripe.paymentIntents.retrieve(data.clientSecret.split("_secret_")[0]);
+      if (current.client_secret === data.clientSecret) {
+        if (current.status === "succeeded" || current.status === "processing") {
+          // Already paid: never hand out a second intent for the same checkout.
+          return NextResponse.json({ ok: false, code: "already_paid", error: "This payment has already been submitted." }, { status: 409 });
+        }
+        if (current.status === "requires_payment_method" || current.status === "requires_confirmation") {
+          intent = await stripe.paymentIntents.update(current.id, params);
+        } else if (current.status !== "canceled") {
+          // Stuck mid-authentication: cancel so the old one can't also be paid.
+          await stripe.paymentIntents.cancel(current.id);
+        }
       }
-    } catch {
-      /* fall through to create a fresh intent */
     }
-  }
-  if (!intent) {
-    intent = await stripe.paymentIntents.create({
-      amount: priced.totalCents,
+    intent ??= await stripe.paymentIntents.create({
+      ...params,
       currency: "eur",
       automatic_payment_methods: { enabled: true },
-      metadata,
     });
-  }
 
-  return NextResponse.json({
-    ok: true,
-    clientSecret: intent.client_secret,
-    paymentIntentId: intent.id,
-    breakdown: {
-      subtotalCents: priced.subtotalCents,
-      discountCents: priced.discountCents,
-      shippingCents: priced.shippingCents,
-      totalCents: priced.totalCents,
-      discount: priced.discount,
-    },
-  });
+    const snapshot = JSON.stringify({
+      priced,
+      contact,
+      isGift: data.isGift,
+      giftMessage: data.giftMessage,
+    } satisfies CheckoutSnapshot);
+    await prisma.pendingCheckout.upsert({
+      where: { paymentIntentId: intent.id },
+      create: { paymentIntentId: intent.id, snapshot },
+      update: { snapshot },
+    });
+    // Don't hoard personal data from checkouts that never completed.
+    await prisma.pendingCheckout
+      .deleteMany({ where: { updatedAt: { lt: new Date(Date.now() - SNAPSHOT_TTL_MS) } } })
+      .catch(() => {});
+
+    return NextResponse.json({ ok: true, clientSecret: intent.client_secret, totalCents: priced.totalCents });
+  } catch (e) {
+    console.error("[checkout] could not prepare payment:", e);
+    return NextResponse.json({ ok: false, error: "Could not start the payment. Please try again." }, { status: 502 });
+  }
 }

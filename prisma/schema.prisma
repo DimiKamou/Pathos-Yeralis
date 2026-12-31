@@ -67,7 +67,7 @@ model Order {
   shippingCents Int     @default(0)
   taxCents      Int     @default(0)
   payment      String   @default("Awaiting payment") // Paid | Awaiting payment | Refunded
-  method       String // Card | Apple Pay | Google Pay | Bank transfer
+  method       String // Card | Apple Pay | Google Pay | Klarna | … | Bank transfer
   fulfillment  String   @default("Unfulfilled") // Unfulfilled | Shipped | Delivered
   discountCode String?
   discountPct  Float?
@@ -89,6 +89,19 @@ model Order {
   lines OrderLine[]
 
   @@index([createdAt])
+}
+
+// What a shopper agreed to buy, saved when their Stripe PaymentIntent is priced
+// so the webhook can create the order without the browser. Rows older than 30
+// days are purged.
+model PendingCheckout {
+  paymentIntentId String   @id
+  snapshot        String // JSON: CheckoutSnapshot (src/lib/checkout.ts)
+  status          String   @default("open") // open | completed | refunding | refunded
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  @@index([updatedAt])
 }
 
 model OrderLine {

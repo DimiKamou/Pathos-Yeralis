@@ -6,6 +6,7 @@ import {
   bankInstructionsHtml,
   campaignHtml,
   shippedHtml,
+  autoRefundHtml,
   newOrderOwnerHtml,
   type OrderEmailData,
   type CampaignData,
@@ -79,6 +80,19 @@ export async function sendOwnerOrderAlert(order: OrderForEmail): Promise<void> {
     });
   } catch (err) {
     console.error("[email] owner order alert failed:", err);
+  }
+}
+
+// A paid order that couldn't be fulfilled (sold out mid-payment) was refunded.
+export async function sendAutoRefundEmail(o: { customer: string; email: string; totalEur: number }): Promise<void> {
+  try {
+    await getEmailProvider().send({
+      to: o.email,
+      subject: "Your PATHOS payment has been refunded",
+      html: autoRefundHtml(o),
+    });
+  } catch (err) {
+    console.error("[email] auto-refund email failed:", err);
   }
 }
 

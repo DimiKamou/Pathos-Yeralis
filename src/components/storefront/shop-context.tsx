@@ -8,6 +8,7 @@ import {
   createContext,
   useContext,
   useEffect,
+  useRef,
   useState,
   type ReactNode,
 } from "react";
@@ -31,6 +32,8 @@ interface ShopContextValue {
   setCartOpen: (v: boolean) => void;
   checkout: boolean;
   setCheckout: (v: boolean) => void;
+  // While a payment is in flight, checkout can't be closed (and so re-paid).
+  lockCheckout: (locked: boolean) => void;
   wish: string[];
   wishOpen: boolean;
   setWishOpen: (v: boolean) => void;
@@ -72,7 +75,15 @@ export function ShopProvider({
   const [recent, setRecent] = useState<string[]>([]);
   const [pdp, setPdp] = useState<StoreProduct | null>(null);
   const [cartOpen, setCartOpen] = useState(false);
-  const [checkout, setCheckout] = useState(false);
+  const [checkout, setCheckoutOpen] = useState(false);
+  const checkoutLocked = useRef(false);
+  const lockCheckout = (locked: boolean) => {
+    checkoutLocked.current = locked;
+  };
+  const setCheckout = (open: boolean) => {
+    if (!open && checkoutLocked.current) return;
+    setCheckoutOpen(open);
+  };
   const [wishOpen, setWishOpen] = useState(false);
   const [discount, setDiscount] = useState<DiscountResult | null>(null);
   const [query, setQuery] = useState("");
@@ -185,7 +196,8 @@ export function ShopProvider({
     }
   };
   const clearDiscount = () => setDiscount(null);
-  const discountAmount = discount ? +(subtotal * discount.pct).toFixed(2) : 0;
+  // Rounded in cents, exactly like priceCart() on the server.
+  const discountAmount = discount ? Math.round(Math.round(subtotal * 100) * discount.pct) / 100 : 0;
   const freeShipCode = !!(discount && discount.freeShip);
 
   return (
@@ -208,6 +220,7 @@ export function ShopProvider({
         setCartOpen,
         checkout,
         setCheckout,
+        lockCheckout,
         wish,
         wishOpen,
         setWishOpen,

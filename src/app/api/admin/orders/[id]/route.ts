@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 import { prisma } from "@/lib/prisma";
 import { serializeOrderForClient } from "@/lib/order-serialize";
-import { getStripe, isStripeConfigured } from "@/lib/stripe";
+import { markRefunded, refundPayment } from "@/lib/checkout";
 import { sendShippedEmail } from "@/lib/email";
 
 const schema = z.object({
@@ -14,7 +14,7 @@ const schema = z.object({
 });
 
 // Update order status. Marking Refunded restocks the items (+ refunds via
-// Stripe when possible); marking Shipped emails the customer.
+// Stripe for online payments); marking Shipped emails the customer.
 export async function PATCH(req: Request, { params }: { params: Promise<{ id: string }> }) {
   const { id } = await params;
   let data: z.infer<typeof schema>;
@@ -32,41 +32,24 @@ export async function PATCH(req: Request, { params }: { params: Promise<{ id: st
   const wantsRefund = data.payment === "Refunded" && existing.payment !== "Refunded";
   const becomingShipped = data.fulfillment === "Shipped" && existing.fulfillment !== "Shipped";
 
-  if (wantsRefund) {
-    // Atomically claim the refund transition: only the request that actually
-    // flips Paid -> Refunded performs the restock + Stripe refund. Concurrent
-    // PATCHes see claim.count === 0 and skip, keeping the operation idempotent.
-    const claim = await prisma.order.updateMany({
-      where: { id, payment: { not: "Refunded" } },
-      data: { payment: "Refunded" },
-    });
+  if (existing.payment === "Refunded" && data.payment && data.payment !== "Refunded") {
+    return NextResponse.json({ ok: false, error: "A refunded order can't be reopened." }, { status: 409 });
+  }
 
-    if (claim.count === 1) {
-      // Restock + decrement `sold` once (floored at 0).
-      await prisma.$transaction(
-        existing.lines
-          .filter((l) => l.productId)
-          .map((l) =>
-            prisma.product.updateMany({
-              where: { id: l.productId! },
-              data: { stock: { increment: l.qty }, sold: { decrement: l.qty } },
-            }),
-          ),
-      );
-      await prisma.product.updateMany({ where: { sold: { lt: 0 } }, data: { sold: 0 } });
-      // Best-effort Stripe refund (won't block the status change). The
-      // idempotency key prevents a duplicate refund if this runs twice.
-      if (existing.stripePaymentIntentId && isStripeConfigured()) {
-        try {
-          await getStripe().refunds.create(
-            { payment_intent: existing.stripePaymentIntentId },
-            { idempotencyKey: "refund_" + id },
-          );
-        } catch (err) {
-          console.error("[refund] Stripe refund failed:", err);
-        }
+  if (wantsRefund) {
+    // Money first: only mark the order refunded once Stripe has accepted it.
+    if (existing.stripePaymentIntentId) {
+      try {
+        await refundPayment(existing.stripePaymentIntentId);
+      } catch (err) {
+        console.error("[refund] Stripe refund failed:", err);
+        return NextResponse.json(
+          { ok: false, error: "Stripe did not accept the refund, so nothing was changed. " + (err instanceof Error ? err.message : "") },
+          { status: 502 },
+        );
       }
     }
+    await markRefunded(existing);
   }
 
   const order = await prisma.order.update({ where: { id }, data, include: { lines: true } });

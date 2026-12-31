@@ -1,18 +1,17 @@
 "use client";
 
 // 3-step checkout (Details → Payment → Review) ported from the prototype, with
-// the demo card fields replaced by Stripe's Payment Element, Apple/Google Pay
-// via the Payment Request Button, and the manual bank-transfer flow. All money
-// is recomputed server-side; this component only displays + collects.
+// the demo card fields replaced by Stripe's Payment Element (cards, Apple/Google
+// Pay and whatever else is enabled in the Stripe dashboard) plus the manual
+// bank-transfer flow. All money is recomputed server-side; this component only
+// displays + collects.
 import { useEffect, useRef, useState } from "react";
 import {
   Elements,
   PaymentElement,
-  PaymentRequestButtonElement,
   useElements,
   useStripe,
 } from "@stripe/react-stripe-js";
-import type { PaymentRequest } from "@stripe/stripe-js";
 import { useShop } from "./shop-context";
 import { eur } from "@/lib/money";
 import { ArtBox } from "./product-art";
@@ -22,6 +21,7 @@ import { BankIcon, CardIcon, CloseIcon, CopyIcon, LockIcon } from "./icons";
 import type { BankDetails } from "@/lib/bank";
 import type { CommerceSetting } from "@/lib/types";
 import type { ClientOrder } from "@/lib/order-serialize";
+import type { PaymentConfig } from "@/lib/stripe";
 
 const COUNTRY_CODE: Record<string, string> = {
   Greece: "GR",
@@ -35,6 +35,14 @@ const COUNTRY_CODE: Record<string, string> = {
 };
 
 type Method = "card" | "bank";
+type Mode = PaymentConfig["mode"] | "loading";
+
+// Full-panel outcomes other than a confirmed order.
+interface Notice {
+  title: string;
+  body: string;
+  busy?: boolean;
+}
 
 interface Info {
   name: string;
@@ -53,21 +61,27 @@ function CheckBig() {
   );
 }
 
-const stripePromise = getStripePromise();
-
 export function Checkout({ bank, commerce }: { bank: BankDetails; commerce: CommerceSetting }) {
-  const { checkout, setCheckout, items, subtotal, clear, discount, discountAmount, freeShipCode } = useShop();
+  const { checkout, setCheckout, items, subtotal, clear, discount, discountAmount, freeShipCode, lockCheckout } = useShop();
   const [step, setStep] = useState(0);
   const [info, setInfo] = useState<Info>({ name: "", email: "", address: "", city: "", zip: "", country: "Greece" });
   const [isGift, setIsGift] = useState(false);
   const [giftMessage, setGiftMessage] = useState("");
-  const stripeAvailable = !!stripePromise;
-  // "card" is offered in both real (Stripe) and offline-demo modes.
+  const [config, setConfig] = useState<PaymentConfig | null>(null);
+  const mode: Mode = config?.mode ?? "loading";
+  // "card" means "pay online": Stripe, or the simulated payment in demo mode.
   const [method, setMethod] = useState<Method>("card");
   const [order, setOrder] = useState<ClientOrder | null>(null);
   const [copied, setCopied] = useState(false);
   const [clientSecret, setClientSecret] = useState<string | null>(null);
-  const piRef = useRef<string | null>(null);
+  const secretRef = useRef<string | null>(null);
+  // What the server priced, and for which inputs. Paying is only possible while
+  // `synced` matches the current inputs, so the charge equals what's on screen.
+  const [synced, setSynced] = useState<{ key: string; totalCents: number } | null>(null);
+  const [intentError, setIntentError] = useState("");
+  const [retry, setRetry] = useState(0);
+  const [notice, setNotice] = useState<Notice | null>(null);
+  const returning = useRef(false);
   const [placing, setPlacing] = useState(false);
   const [payError, setPayError] = useState("");
 
@@ -85,48 +99,141 @@ export function Checkout({ bank, commerce }: { bank: BankDetails; commerce: Comm
       : commerce.taxIncluded
         ? taxableBase - taxableBase / (1 + taxRate)
         : taxableBase * taxRate;
-  const total = taxableBase + shipping + (commerce.taxIncluded ? 0 : tax);
+  const localTotal = taxableBase + shipping + (commerce.taxIncluded ? 0 : tax);
   const cart = items.map((it) => ({ id: it.id, variant: it.variant || undefined, qty: it.qty }));
 
-  useEffect(() => {
-    if (checkout) {
-      setStep(0);
-      setOrder(null);
-      setMethod("card");
-      setClientSecret(null);
-      piRef.current = null;
-      setPayError("");
-      setIsGift(false);
-      setGiftMessage("");
-    }
-  }, [checkout, stripeAvailable]);
+  const orderBody = { cart, discountCode: discount?.code ?? null, contact: info, isGift, giftMessage: isGift ? giftMessage : null };
+  const orderKey = JSON.stringify(orderBody);
+  const ready = synced?.key === orderKey;
+  const total = method === "card" && ready ? synced.totalCents / 100 : localTotal;
 
-  // Create / refresh the PaymentIntent once on the Payment step (and whenever
-  // the total changes) so the Payment Element + wallet share one secret.
   useEffect(() => {
-    if (!checkout || step < 1 || !stripeAvailable || items.length === 0) return;
+    if (!checkout) return;
+    if (returning.current) {
+      returning.current = false; // opened by the redirect handler below
+      return;
+    }
+    setStep(0);
+    setOrder(null);
+    setNotice(null);
+    setMethod(config?.mode === "bank" ? "bank" : "card");
+    setClientSecret(null);
+    secretRef.current = null;
+    setSynced(null);
+    setIntentError("");
+    setPayError("");
+    setIsGift(false);
+    setGiftMessage("");
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [checkout]);
+
+  // Which methods are on offer is decided by the server at runtime.
+  useEffect(() => {
+    if (!checkout || config) return;
+    fetch("/api/checkout/config")
+      .then((r) => (r.ok ? r.json() : Promise.reject(new Error("config"))))
+      .catch(() => ({ mode: "bank" }))
+      .then((c: PaymentConfig) => {
+        setConfig(c);
+        if (c.mode === "bank") setMethod("bank");
+        if (c.mode === "stripe") {
+          getStripePromise(c.publishableKey).catch(() => {
+            setConfig({ mode: "bank" }); // script blocked: don't strand the shopper
+            setMethod("bank");
+          });
+        }
+      });
+  }, [checkout, config]);
+
+  // Create / re-price the PaymentIntent whenever anything about the order
+  // changes, so the Payment Element always charges the server's total.
+  useEffect(() => {
+    if (!checkout || step < 1 || mode !== "stripe" || items.length === 0) return;
     let cancelled = false;
+    setIntentError("");
     (async () => {
       try {
         const res = await fetch("/api/checkout/intent", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ cart, discountCode: discount?.code ?? null, email: info.email, paymentIntentId: piRef.current }),
+          body: JSON.stringify({ ...orderBody, clientSecret: secretRef.current }),
         });
         const data = await res.json();
-        if (!cancelled && data.ok) {
-          piRef.current = data.paymentIntentId;
+        if (cancelled) return;
+        if (data.ok) {
+          secretRef.current = data.clientSecret;
           setClientSecret(data.clientSecret);
+          setSynced({ key: orderKey, totalCents: data.totalCents });
+        } else if (data.code === "already_paid" && secretRef.current) {
+          await finalize(secretRef.current);
+        } else {
+          setIntentError(data.error || "Could not start the payment. Please try again.");
         }
       } catch {
-        /* ignore — bank transfer still works */
+        if (!cancelled) setIntentError("Could not reach the payment service. Please try again.");
       }
     })();
     return () => {
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [checkout, step, total, stripeAvailable]);
+  }, [checkout, step > 0, mode, orderKey, retry]);
+
+  // Declared above the early return: the redirect handler runs while closed.
+  const onPaid = (o: ClientOrder) => {
+    setOrder(o);
+    clear();
+  };
+
+  // Turn a submitted payment into a confirmation. Returns an error message only
+  // when the shopper was NOT charged and may try again.
+  const finalize = async (secret: string): Promise<string | null> => {
+    try {
+      const res = await fetch("/api/checkout/complete", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ clientSecret: secret }),
+      });
+      const data = await res.json();
+      if (data.ok && data.order) {
+        setNotice(null);
+        onPaid(data.order);
+        return null;
+      }
+      if (data.code === "not_paid") return data.error;
+      if (data.code === "refunded") {
+        setNotice({ title: "Payment refunded", body: data.error });
+        return null;
+      }
+      if (data.ok && data.processing) {
+        setNotice({ title: "Payment processing", body: "Your bank is still confirming the payment. We'll email your order confirmation as soon as it clears." });
+        clear();
+        return null;
+      }
+    } catch {
+      /* fall through: the payment went out, the webhook will record it */
+    }
+    setNotice({ title: "Payment received", body: "We're still confirming your order and will email you shortly. Please don't pay again. If you don't hear from us, contact us and we'll sort it out." });
+    clear();
+    return null;
+  };
+
+  // Back from a redirect-based payment (3-D Secure, Klarna, bank redirects):
+  // Stripe appends the client secret to return_url.
+  useEffect(() => {
+    const url = new URL(window.location.href);
+    const secret = url.searchParams.get("payment_intent_client_secret");
+    if (!secret) return;
+    for (const k of ["payment_intent", "payment_intent_client_secret", "redirect_status"]) url.searchParams.delete(k);
+    window.history.replaceState(null, "", url);
+    returning.current = true;
+    setNotice({ title: "Confirming your payment", body: "One moment, please.", busy: true });
+    setCheckout(true);
+    finalize(secret).then((err) => {
+      if (err) setNotice({ title: "Payment not completed", body: err + " Your bag is still here if you'd like to try again." });
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   if (!checkout) return null;
 
@@ -142,11 +249,6 @@ export function Checkout({ bank, commerce }: { bank: BankDetails; commerce: Comm
     }
     setCopied(true);
     setTimeout(() => setCopied(false), 1800);
-  };
-
-  const onPaid = (o: ClientOrder) => {
-    setOrder(o);
-    clear();
   };
 
   // Fire-and-forget abandoned-cart snapshot when the shopper reaches Payment.
@@ -170,7 +272,7 @@ export function Checkout({ bank, commerce }: { bank: BankDetails; commerce: Comm
       const res = await fetch("/api/checkout/bank", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ cart, discountCode: discount?.code ?? null, contact: info, isGift, giftMessage: isGift ? giftMessage : null }),
+        body: orderKey,
       });
       const data = await res.json();
       if (data.ok) onPaid(data.order);
@@ -191,9 +293,9 @@ export function Checkout({ bank, commerce }: { bank: BankDetails; commerce: Comm
 
   const flow: FlowProps = {
     step, setStep, method, setMethod, info, items, subtotal, discount, discountAmount, shipping, tax, total,
-    commerce, bank, copied, copyIban, placing, payError, cart, onPaid, placeBank, stripeAvailable,
-    isGift, giftMessage,
-    stripeReady: stripeAvailable && !!clientSecret, f,
+    commerce, bank, copied, copyIban, placing, payError, orderKey, onPaid, placeBank, mode,
+    testMode: config?.mode === "stripe" && config.testMode,
+    isGift, giftMessage, clientSecret, ready, intentError, retryIntent: () => setRetry((n) => n + 1), finalize, lockCheckout,
   };
 
   return (
@@ -201,15 +303,15 @@ export function Checkout({ bank, commerce }: { bank: BankDetails; commerce: Comm
       <div className="absolute inset-0 bg-black/60 backdrop-blur-[2px]" onClick={() => setCheckout(false)}></div>
       <div className="relative flex max-h-[90vh] w-full max-w-lg flex-col overflow-hidden rounded-2xl bg-paper shadow-2xl">
         <div className="flex items-center justify-between border-b border-ink/10 px-6 py-5">
-          <h3 className="font-serif text-[22px] font-medium text-ink">{order ? <span className="whitespace-nowrap">Order confirmed</span> : "Checkout"}</h3>
-          <button onClick={() => setCheckout(false)} className="rounded-lg p-2 text-mute hover:bg-ink/5 hover:text-ink"><CloseIcon size={18} /></button>
+          <h3 className="font-serif text-[22px] font-medium text-ink">{order ? <span className="whitespace-nowrap">Order confirmed</span> : notice ? notice.title : "Checkout"}</h3>
+          <button aria-label="Close checkout" onClick={() => setCheckout(false)} className="rounded-lg p-2 text-mute hover:bg-ink/5 hover:text-ink"><CloseIcon size={18} /></button>
         </div>
 
         {order ? (
           order.payment === "Awaiting payment" ? (
             <div className="px-7 py-9 text-center">
               <div className="mx-auto mb-5 flex h-16 w-16 items-center justify-center rounded-full bg-gold/15 text-gold"><BankIcon size={28} /></div>
-              <div className="font-serif text-[26px] font-medium text-ink">Almost there{info.name ? ", " + info.name.split(" ")[0] : ""}!</div>
+              <div className="font-serif text-[26px] font-medium text-ink">Almost there{order.customer ? ", " + order.customer.split(" ")[0] : ""}!</div>
               <p className="mx-auto mt-3 max-w-sm text-[13.5px] font-light leading-relaxed text-mute">Order <span className="font-medium text-ink">#{order.number}</span> is reserved. Transfer <span className="font-medium text-ink">{eur(order.totalEur)}</span> to the account below using <span className="font-medium text-ink">#{order.number}</span> as the reference — we ship the moment it clears.</p>
               <div className="mx-auto mt-5 max-w-xs space-y-1.5 rounded-xl border border-ink/12 bg-sand/30 p-4 text-left text-[12.5px] text-ink">
                 <div className="flex justify-between gap-3"><span className="text-mute">IBAN</span><span className="font-mono">{bank.iban}</span></div>
@@ -221,11 +323,16 @@ export function Checkout({ bank, commerce }: { bank: BankDetails; commerce: Comm
           ) : (
             <div className="px-7 py-10 text-center">
               <div className="mx-auto mb-5 flex h-16 w-16 items-center justify-center rounded-full bg-gold/15 text-gold"><CheckBig /></div>
-              <div className="font-serif text-[26px] font-medium text-ink">Thank you{info.name ? ", " + info.name.split(" ")[0] : ""}!</div>
-              <p className="mx-auto mt-3 max-w-xs text-[13.5px] font-light leading-relaxed text-mute">Your order <span className="font-medium text-ink">#{order.number}</span> is confirmed. We&apos;ve emailed a receipt to <span className="text-ink">{info.email}</span> and will let you know when it ships.</p>
+              <div className="font-serif text-[26px] font-medium text-ink">Thank you{order.customer ? ", " + order.customer.split(" ")[0] : ""}!</div>
+              <p className="mx-auto mt-3 max-w-xs text-[13.5px] font-light leading-relaxed text-mute">Your order <span className="font-medium text-ink">#{order.number}</span> is confirmed. We&apos;ve emailed a receipt to <span className="text-ink">{order.email}</span> and will let you know when it ships.</p>
               <button onClick={() => setCheckout(false)} className="mt-7 rounded-full bg-ink px-7 py-3 text-[12px] font-medium uppercase tracking-[0.16em] text-paper hover:bg-ink/90">Continue shopping</button>
             </div>
           )
+        ) : notice ? (
+          <div className="px-7 py-10 text-center" role="status">
+            <p className="mx-auto max-w-sm text-[13.5px] font-light leading-relaxed text-mute">{notice.body}</p>
+            {!notice.busy && <button onClick={() => setCheckout(false)} className="mt-7 rounded-full bg-ink px-7 py-3 text-[12px] font-medium uppercase tracking-[0.16em] text-paper hover:bg-ink/90">Close</button>}
+          </div>
         ) : (
           <>
             <div className="flex items-center justify-between gap-2 border-b border-ink/8 px-6 py-4">
@@ -267,11 +374,11 @@ export function Checkout({ bank, commerce }: { bank: BankDetails; commerce: Comm
               </>
             ) : (
               // Always wrap in <Elements> so PayArea's useStripe/useElements are
-              // safe. stripe=null in offline-demo mode; keyed by clientSecret so
+              // safe. stripe=null unless Stripe is on; keyed by clientSecret so
               // the Payment Element mounts with its secret once the intent exists.
               <Elements
                 key={clientSecret || "no-cs"}
-                stripe={stripeAvailable ? stripePromise : null}
+                stripe={config?.mode === "stripe" ? getStripePromise(config.publishableKey) : null}
                 options={clientSecret ? { clientSecret, appearance: elementsAppearance } : undefined}
               >
                 <PayArea {...flow} />
@@ -303,14 +410,19 @@ interface FlowProps {
   copyIban: () => void;
   placing: boolean;
   payError: string;
-  cart: { id: string; variant?: string; qty: number }[];
+  orderKey: string; // JSON body shared by all the order endpoints
   onPaid: (o: ClientOrder) => void;
   placeBank: () => void;
-  stripeAvailable: boolean;
+  mode: Mode;
+  testMode: boolean;
   isGift: boolean;
   giftMessage: string;
-  stripeReady: boolean;
-  f: string;
+  clientSecret: string | null;
+  ready: boolean;
+  intentError: string;
+  retryIntent: () => void;
+  finalize: (secret: string) => Promise<string | null>;
+  lockCheckout: (locked: boolean) => void;
 }
 
 // Renders Payment (step 1) + Review (step 2) bodies and their footer. Lives
@@ -320,94 +432,52 @@ function PayArea(p: FlowProps) {
   const elements = useElements();
   const [localErr, setLocalErr] = useState("");
   const [busy, setBusy] = useState(false);
-  const [paymentRequest, setPaymentRequest] = useState<PaymentRequest | null>(null);
+  const [fresh, setFresh] = useState(true);
 
-  // Wallet (Apple/Google Pay) express button — only appears when the browser
-  // actually has a wallet available.
+  // The intent was re-priced server-side: refresh the mounted Element so wallet
+  // sheets show the new amount.
   useEffect(() => {
-    if (!stripe || p.method === "bank") return;
-    const pr = stripe.paymentRequest({
-      country: "GR",
-      currency: "eur",
-      total: { label: "PATHOS by Yeralis", amount: Math.round(p.total * 100) },
-      requestPayerName: true,
-      requestPayerEmail: true,
+    if (!elements || !p.ready) return;
+    let cancelled = false;
+    setFresh(false);
+    elements.fetchUpdates().finally(() => {
+      if (!cancelled) setFresh(true);
     });
-    pr.canMakePayment().then((res) => {
-      if (res) setPaymentRequest(pr);
-    });
-    pr.on("paymentmethod", async (ev) => {
-      try {
-        const intentRes = await fetch("/api/checkout/intent", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ cart: p.cart, discountCode: p.discount?.code ?? null, email: p.info.email }),
-        });
-        const intent = await intentRes.json();
-        if (!intent.ok) {
-          ev.complete("fail");
-          return;
-        }
-        const { error, paymentIntent } = await stripe.confirmCardPayment(
-          intent.clientSecret,
-          { payment_method: ev.paymentMethod.id },
-          { handleActions: true },
-        );
-        if (error) {
-          ev.complete("fail");
-          return;
-        }
-        ev.complete("success");
-        if (paymentIntent && paymentIntent.status === "succeeded") {
-          const wallet = ev.walletName === "applePay" ? "apple" : ev.walletName === "googlePay" ? "google" : "card";
-          await finalize(paymentIntent.id, wallet);
-        }
-      } catch {
-        ev.complete("fail");
-      }
-    });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [stripe, p.method, p.total]);
+    return () => {
+      cancelled = true;
+    };
+  }, [elements, p.ready, p.total]);
 
-  const finalize = async (paymentIntentId: string, methodHint: "card" | "apple" | "google") => {
-    const res = await fetch("/api/checkout/complete", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ paymentIntentId, cart: p.cart, discountCode: p.discount?.code ?? null, contact: p.info, method: methodHint, isGift: p.isGift, giftMessage: p.isGift ? p.giftMessage : null }),
-    });
-    const data = await res.json();
-    if (data.ok) p.onPaid(data.order);
-    else setLocalErr(data.error || "Could not finalize order");
-  };
-
+  // Nothing may be awaited before confirmPayment: wallet sheets need the click.
   const payCard = async () => {
-    if (!stripe || !elements || busy) return;
+    if (!stripe || !elements || !p.clientSecret || busy) return;
     setBusy(true);
     setLocalErr("");
-    const { error: submitError } = await elements.submit();
-    if (submitError) {
-      setLocalErr(submitError.message || "Please check your card details");
+    p.lockCheckout(true);
+    try {
+      const { error, paymentIntent } = await stripe.confirmPayment({
+        elements,
+        redirect: "if_required",
+        confirmParams: { return_url: window.location.href },
+      });
+      const status = paymentIntent?.status ?? error?.payment_intent?.status;
+      if (status === "succeeded" || status === "processing") {
+        const err = await p.finalize(p.clientSecret);
+        if (err) setLocalErr(err);
+      } else {
+        setLocalErr(error?.message || "The payment was not completed. Please try again.");
+        if (error?.type === "validation_error") p.setStep(1); // show the field
+      }
+    } catch {
+      setLocalErr("Something went wrong. Please try again.");
+    } finally {
+      p.lockCheckout(false);
       setBusy(false);
-      return;
     }
-    const { error, paymentIntent } = await stripe.confirmPayment({
-      elements,
-      redirect: "if_required",
-      confirmParams: { return_url: typeof window !== "undefined" ? window.location.href : "" },
-    });
-    if (error) {
-      setLocalErr(error.message || "Payment failed");
-      setBusy(false);
-      return;
-    }
-    if (paymentIntent && paymentIntent.status === "succeeded") {
-      await finalize(paymentIntent.id, "card");
-    }
-    setBusy(false);
   };
 
   // Offline demo: no Stripe → create a paid test order via /api/checkout/demo.
-  const demoMode = !p.stripeAvailable;
+  const demoMode = p.mode === "demo";
   const payDemo = async () => {
     if (busy) return;
     setBusy(true);
@@ -416,7 +486,7 @@ function PayArea(p: FlowProps) {
       const res = await fetch("/api/checkout/demo", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ cart: p.cart, discountCode: p.discount?.code ?? null, contact: p.info, isGift: p.isGift, giftMessage: p.isGift ? p.giftMessage : null }),
+        body: p.orderKey,
       });
       const data = await res.json();
       if (data.ok) p.onPaid(data.order);
@@ -439,43 +509,39 @@ function PayArea(p: FlowProps) {
   const payLabel = p.method === "bank" ? "Confirm order" : "Pay " + eur(p.total);
   const onPay = p.method === "bank" ? p.placeBank : demoMode ? payDemo : payCard;
   const busyAll = busy || p.placing;
+  const cardReady = demoMode || (p.mode === "stripe" && !!stripe && p.ready && fresh);
+  const canPay = !busyAll && (p.method === "bank" || cardReady);
+  const error = localErr || p.payError || (p.method === "card" ? p.intentError : "");
 
   return (
     <>
       <div className="flex-1 space-y-3 overflow-y-auto px-6 py-6">
         {/* ── Payment step (kept mounted so the card field survives step 2) ── */}
         <div className={p.step === 1 ? "space-y-3" : "hidden"}>
-          <div className="rounded-lg bg-sand/40 p-3 text-[11.5px] font-light text-mute">
+          {(demoMode || p.testMode) && <div className="rounded-lg bg-sand/40 p-3 text-[11.5px] font-light text-mute">
             {demoMode
               ? "Offline demo — a paid test order is created instantly (no charge, no network). Add Stripe test keys to enable real card & wallet payments."
               : "Test mode — use Stripe test card 4242 4242 4242 4242, any future date & CVC."}
-          </div>
-          {/* express pay */}
-          {/* Apple/Google Pay express button — only shown when the browser
-              actually has a wallet available (no misleading dead pills). */}
-          {p.stripeAvailable && paymentRequest && (
-            <>
-              <PaymentRequestButtonElement options={{ paymentRequest }} />
-              <div className="flex items-center gap-3 py-1 text-[11px] uppercase tracking-[0.16em] text-mute"><span className="h-px flex-1 bg-ink/10" />or pay another way<span className="h-px flex-1 bg-ink/10" /></div>
-            </>
-          )}
+          </div>}
           {/* method picker */}
           <div className="space-y-2.5">
-            <MethodRow
-              id="card"
-              icon={<CardIcon size={20} />}
-              title={demoMode ? "Card (demo)" : "Credit / debit card"}
-              sub={demoMode ? "Simulated — no real charge" : "Visa · Mastercard · Maestro"}
-            />
+            {p.mode !== "bank" && (
+              <MethodRow
+                id="card"
+                icon={<CardIcon size={20} />}
+                title={demoMode ? "Card (demo)" : "Pay online"}
+                sub={demoMode ? "Simulated — no real charge" : "Card · Apple Pay · Google Pay"}
+              />
+            )}
             <MethodRow id="bank" icon={<BankIcon size={20} />} title="Bank transfer / deposit" sub="Pay by IBAN — ships once it clears" />
           </div>
           {p.method === "card" && !demoMode && (
-            p.stripeReady ? (
+            p.clientSecret ? (
               <div className="space-y-3 pt-1">
                 <PaymentElement options={{ layout: "tabs" }} />
                 <div className="flex items-center justify-center gap-1.5 text-[11px] font-light text-mute"><LockIcon size={13} className="text-gold" /> Encrypted &amp; secure · we never store card numbers</div>
               </div>
-            ) : (
+            ) : !p.intentError && (
               <div className="rounded-lg border border-ink/12 bg-sand/30 px-4 py-6 text-center text-[12.5px] font-light text-mute">Loading secure payment…</div>
             )
           )}
@@ -525,7 +591,7 @@ function PayArea(p: FlowProps) {
             </div>
             <div className="mt-3 flex items-center justify-between rounded-lg bg-sand/40 px-3 py-2.5 text-[12.5px]">
               <span className="whitespace-nowrap text-mute">Paying with</span>
-              <span className="flex items-center gap-1.5 whitespace-nowrap font-medium text-ink">{p.method === "card" ? <CardIcon size={15} className="text-mute" /> : <BankIcon size={15} className="text-mute" />}{p.method === "card" ? "Card" : "Bank transfer"}</span>
+              <span className="flex items-center gap-1.5 whitespace-nowrap font-medium text-ink">{p.method === "card" ? <CardIcon size={15} className="text-mute" /> : <BankIcon size={15} className="text-mute" />}{p.method === "card" ? (demoMode ? "Card (demo)" : "Online payment") : "Bank transfer"}</span>
             </div>
             <div className="mt-2 text-[12px] font-light text-mute">Shipping to {p.info.name}, {p.info.address}, {p.info.city} {p.info.zip}, {p.info.country}.</div>
             {p.isGift && (
@@ -536,14 +602,19 @@ function PayArea(p: FlowProps) {
           </>
         )}
 
-        {(localErr || p.payError) && <div className="rounded-lg bg-rose-50 px-3 py-2 text-[12px] text-rose-600">{localErr || p.payError}</div>}
+        {error && (
+          <div role="alert" className="rounded-lg bg-rose-50 px-3 py-2 text-[12px] text-rose-600">
+            {error}
+            {error === p.intentError && <button onClick={p.retryIntent} className="ml-2 font-medium underline">Try again</button>}
+          </div>
+        )}
       </div>
 
       <div className="flex items-center gap-2.5 border-t border-ink/10 px-6 py-4">
-        <button onClick={() => p.setStep(p.step - 1)} className="rounded-lg border border-ink/15 px-4 py-2.5 text-[12.5px] font-medium text-ink/80 hover:bg-ink/[0.04]">Back</button>
+        <button disabled={busyAll} onClick={() => p.setStep(p.step - 1)} className="rounded-lg border border-ink/15 px-4 py-2.5 text-[12.5px] font-medium text-ink/80 hover:bg-ink/[0.04]">Back</button>
         {p.step === 1 && <button onClick={() => p.setStep(2)} className="ml-auto rounded-lg bg-ink px-5 py-2.5 text-[12.5px] font-medium text-paper transition-colors hover:bg-ink/90">Continue</button>}
         {p.step === 2 && (
-          <button onClick={onPay} disabled={busyAll} className={`ml-auto rounded-lg bg-gold px-6 py-2.5 text-[12.5px] font-medium uppercase tracking-[0.14em] text-white hover:bg-gold/90 ${busyAll ? "opacity-60" : ""}`}>
+          <button onClick={onPay} disabled={!canPay} className={`ml-auto rounded-lg bg-gold px-6 py-2.5 text-[12.5px] font-medium uppercase tracking-[0.14em] text-white hover:bg-gold/90 ${canPay ? "" : "opacity-60"}`}>
             {busyAll ? "Processing…" : payLabel}
           </button>
         )}

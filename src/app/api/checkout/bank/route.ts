@@ -1,32 +1,16 @@
 import { NextResponse } from "next/server";
-import { z } from "zod";
-import { prisma } from "@/lib/prisma";
+import type { z } from "zod";
 import { priceCart, createOrder, type ContactInput } from "@/lib/orders";
-import { sendOrderEmail } from "@/lib/email";
+import { afterOrderCreated, checkoutSchema } from "@/lib/checkout";
 import { serializeOrderForClient } from "@/lib/order-serialize";
 import { BANK } from "@/lib/bank";
-
-const schema = z.object({
-  cart: z.array(z.object({ id: z.string(), variant: z.string().optional(), qty: z.number() })),
-  discountCode: z.string().optional().nullable(),
-  contact: z.object({
-    name: z.string(),
-    email: z.string().email(),
-    address: z.string().optional(),
-    city: z.string().optional(),
-    zip: z.string().optional(),
-    country: z.string().optional(),
-  }),
-  isGift: z.boolean().optional(),
-  giftMessage: z.string().max(500).optional().nullable(),
-});
 
 // Manual offline payment: create the order as "Awaiting payment" and email the
 // IBAN + reference. An admin marks it Paid once the deposit clears.
 export async function POST(req: Request) {
-  let data: z.infer<typeof schema>;
+  let data: z.infer<typeof checkoutSchema>;
   try {
-    data = schema.parse(await req.json());
+    data = checkoutSchema.parse(await req.json());
   } catch {
     return NextResponse.json({ ok: false, error: "Invalid request" }, { status: 400 });
   }
@@ -65,22 +49,7 @@ export async function POST(req: Request) {
     throw e;
   }
 
-  await prisma.subscriber
-    .upsert({
-      where: { email: contact.email.toLowerCase() },
-      update: {},
-      create: { email: contact.email.toLowerCase(), source: "Checkout" },
-    })
-    .catch(() => {});
-  await sendOrderEmail({
-    number: order.number,
-    customer: order.customer,
-    email: order.email,
-    payment: order.payment,
-    method: order.method,
-    totalEur: order.totalCents / 100,
-    lines: order.lines.map((l) => ({ name: l.name, qty: l.qty, priceEur: l.priceCents / 100 })),
-  });
+  await afterOrderCreated(order);
 
   return NextResponse.json({ ok: true, order: serializeOrderForClient(order), bank: BANK });
 }

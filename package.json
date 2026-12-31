@@ -7,6 +7,7 @@
     "build": "node scripts/db-provider.mjs && prisma generate && next build",
     "start": "next start",
     "lint": "next lint",
+    "test": "node scripts/test.mjs",
     "postinstall": "node scripts/db-provider.mjs && prisma generate",
     "setup": "node scripts/db-provider.mjs && prisma generate && prisma db push && prisma db seed",
     "doctor": "node scripts/doctor.mjs",
