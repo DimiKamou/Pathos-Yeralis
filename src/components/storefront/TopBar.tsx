@@ -16,7 +16,7 @@ function Logo() {
         <path d="M6 2 H24 L28 8 L15 22 L2 8 Z" stroke="#b1894e" strokeWidth="1" strokeLinejoin="round" />
         <path d="M2 8 H28 M11 2 L8 8 L15 22 M19 2 L22 8 L15 22" stroke="#b1894e" strokeWidth="0.8" strokeLinejoin="round" />
       </svg>
-      <span className="font-serif text-[26px] font-medium leading-none tracking-[0.34em] text-ink pl-[0.34em]">PATHOS</span>
+      <span className="font-serif text-[22px] md:text-[26px] font-medium leading-none tracking-[0.34em] text-ink pl-[0.34em]">PATHOS</span>
       <span className="mt-1 font-serif text-[12px] italic tracking-[0.12em] text-gold">by Yeralis</span>
     </a>
   );
@@ -48,9 +48,9 @@ function ThemeToggle() {
   );
 }
 
-function IconBadge({ children, count, onClick }: { children: React.ReactNode; count?: number; onClick?: () => void }) {
+function IconBadge({ label, children, count, onClick }: { label: string; children: React.ReactNode; count?: number; onClick?: () => void }) {
   return (
-    <button onClick={onClick} className="relative p-1 text-ink/80 hover:text-ink transition-colors">
+    <button onClick={onClick} aria-label={count ? `${label} (${count})` : label} className="relative p-1 text-ink/80 hover:text-ink transition-colors">
       {children}
       {count != null && count > 0 && (
         <span className="absolute -right-1.5 -top-1.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-ink px-[3px] text-[9px] font-medium leading-none text-paper">
@@ -120,7 +120,7 @@ export function TopBar() {
     setMobileOpen(false);
   };
   return (
-    <div className="relative mx-auto grid w-full max-w-[1240px] grid-cols-[1fr_auto_1fr] items-center gap-6 px-8 py-7">
+    <div className="relative mx-auto grid w-full max-w-[1240px] grid-cols-[1fr_auto_1fr] items-center gap-2 px-4 py-7 md:gap-6 md:px-8">
       {/* search — desktop */}
       <div className="hidden md:block">
         <div className="relative max-w-[260px]">
@@ -155,15 +155,18 @@ export function TopBar() {
         <Logo />
       </div>
       {/* account icons */}
-      <div className="col-start-3 flex items-center justify-end gap-5">
+      <div className="col-start-3 flex items-center justify-end gap-2 md:gap-5">
         <ThemeToggle />
-        <IconBadge>
-          <UserIcon size={20} />
-        </IconBadge>
-        <IconBadge count={wishCount} onClick={() => setWishOpen(true)}>
+        {/* No customer accounts yet, so it doesn't earn space on phones. */}
+        <span className="hidden md:block">
+          <IconBadge label="Account">
+            <UserIcon size={20} />
+          </IconBadge>
+        </span>
+        <IconBadge label="Wishlist" count={wishCount} onClick={() => setWishOpen(true)}>
           <HeartIcon size={20} />
         </IconBadge>
-        <IconBadge count={count} onClick={() => setCartOpen(true)}>
+        <IconBadge label="Shopping bag" count={count} onClick={() => setCartOpen(true)}>
           <BagIcon size={20} />
         </IconBadge>
       </div>
